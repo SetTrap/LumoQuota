@@ -1,40 +1,60 @@
 # lumo-usage-tracker.ps1
-# Displays remaining Lumo AI quota via account.proton.me API and appends to quota-history.csv
+# Tracks daily Lumo AI quota via account.proton.me API and appends to quota-history.csv
+# Also fetches monthly API credit balance from lumo.proton.me (payments API).
 # Token source: Lumo Code's own session (~/.lumo/credentials.json) — READ-ONLY.
 # This script never refreshes and never writes credentials: rotation stays Lumo Code's job.
 
 # --- Settings ---
 $ApiUrl     = "https://account.proton.me/api/ai/v1/limits"
+$CreditUrl  = "https://lumo.proton.me/api/payments/v5/products/lumo-credit"
 $CsvPath    = Join-Path $PSScriptRoot "quota-history.csv"
-$CsvHeaders = "timestamp,lite_remaining,max_remaining,images_remaining,note"
+$CsvHeadersOld = "timestamp,lite_remaining,max_remaining,images_remaining,note"
+$CsvHeaders = "timestamp,lite_remaining,max_remaining,images_remaining,credits_remaining,note"
 $CredPath   = Join-Path $env:USERPROFILE ".lumo\credentials.json"
 
 # Ensure CSV exists with headers
 if (-not (Test-Path $CsvPath)) {
     Set-Content -Path $CsvPath -Value $CsvHeaders -Encoding UTF8
 }
+# One-time upgrade: old 5-column file -> add empty credits column
+elseif ((Get-Content -Path $CsvPath -TotalCount 1) -eq $CsvHeadersOld) {
+    $lines = Get-Content -Path $CsvPath
+    $newLines = @($CsvHeaders)
+    foreach ($l in ($lines | Select-Object -Skip 1)) {
+        if ([string]::IsNullOrWhiteSpace($l)) { continue }
+        $p = $l -split ','
+        if ($p.Count -ge 5) { $newLines += "$($p[0]),$($p[1]),$($p[2]),$($p[3]),,$($p[4])" }
+        else { $newLines += $l }
+    }
+    Set-Content -Path $CsvPath -Value $newLines -Encoding UTF8
+}
 
 $timestamp = Get-Date -Format "yyyy-MM-ddTHH:mm:ss"
-$lite = ""; $max = ""; $imgs = ""; $note = ""
+$lite = ""; $max = ""; $imgs = ""; $credits = ""; $note = ""
 $success = $false
 
+# --- Borrow token from Lumo Code (read-only) ---
+if (-not (Test-Path $CredPath)) {
+    throw "Lumo Code credentials not found at $CredPath - run 'lumo' once to log in"
+}
+$cred = Get-Content $CredPath -Raw | ConvertFrom-Json
+$AccessToken = $cred.tokens.access_token
+$PmUid       = $cred.tokens.uid
+
+if ([string]::IsNullOrWhiteSpace($AccessToken) -or [string]::IsNullOrWhiteSpace($PmUid)) {
+    throw "No access_token/uid inside Lumo Code credentials - re-auth Lumo Code"
+}
+
+# Shared auth headers for both endpoints
+# (lumo.proton.me rejects requests without appversion/accept headers: 400)
+$headers = @{
+    "Authorization"  = "Bearer $AccessToken"
+    "x-pm-uid"       = $PmUid
+    "x-pm-appversion" = "web-lumo@2.1.2.1"
+    "accept"         = "application/vnd.protonmail.v1+json"
+}
+
 try {
-    # --- Borrow token from Lumo Code (read-only) ---
-    if (-not (Test-Path $CredPath)) {
-        throw "Lumo Code credentials not found at $CredPath - run 'lumo' once to log in"
-    }
-    $cred = Get-Content $CredPath -Raw | ConvertFrom-Json
-    $AccessToken = $cred.tokens.access_token
-    $PmUid       = $cred.tokens.uid
-
-    if ([string]::IsNullOrWhiteSpace($AccessToken) -or [string]::IsNullOrWhiteSpace($PmUid)) {
-        throw "No access_token/uid inside Lumo Code credentials - re-auth Lumo Code"
-    }
-
-    $headers = @{
-        "Authorization" = "Bearer $AccessToken"
-        "x-pm-uid"      = $PmUid
-    }
     $resp = Invoke-RestMethod -Uri $ApiUrl -Headers $headers -Method GET -ErrorAction Stop
 
     if ($null -eq $resp -or $null -eq $resp.limits -or $null -eq $resp.limits.lite) {
@@ -53,8 +73,22 @@ catch {
     $note = $_.Exception.Message.Replace("`r", " ").Replace("`n", " ")
 }
 
+# --- Credit balance (separate endpoint; failure here should not kill the whole run) ---
+try {
+    $credResp = Invoke-RestMethod -Uri $CreditUrl -Headers $headers -Method GET -ErrorAction Stop
+    if ($null -ne $credResp.Balance) {
+        # Show like the Lumo app does: 14.9646811000 -> 14.96
+        $credits = "{0:N2}" -f [double]$credResp.Balance
+    }
+}
+catch {
+    if ([string]::IsNullOrEmpty($note)) {
+        $note = "Credits fetch failed: " + $_.Exception.Message.Replace("`r", " ").Replace("`n", " ")
+    }
+}
+
 # Append one row (never overwrite existing data)
-$row = "$timestamp,$lite,$max,$imgs,$note"
+$row = "$timestamp,$lite,$max,$imgs,$credits,$note"
 Add-Content -Path $CsvPath -Value $row -Encoding UTF8
 
 # --- Rainmeter feed: write vars file so the skin can display them ---
@@ -62,7 +96,7 @@ if ($success) {
     $skinsRoot = Join-Path $env:USERPROFILE "Documents\Rainmeter\Skins\LumoQuota"
     if (-not (Test-Path $skinsRoot)) { New-Item -ItemType Directory -Path $skinsRoot -Force | Out-Null }
     $updatedStamp = Get-Date -Format "yyyy-MM-dd HH:mm"
-    $vars = "[Variables]`r`nLite=$lite`r`nMax=$max`r`nImages=$imgs`r`nUpdated=$updatedStamp`r`n"
+    $vars = "[Variables]`r`nLite=$lite`r`nMax=$max`r`nImages=$imgs`r`nCredits=$credits`r`nUpdated=$updatedStamp`r`n"
     Set-Content -Path (Join-Path $skinsRoot "quota-vars.inc") -Value $vars -Encoding ASCII
 
     # Tell Rainmeter to re-read the skin now that fresh values are on disk
@@ -77,9 +111,10 @@ if ($success) {
     Write-Host ("  Lite messages : {0}" -f $lite)
     Write-Host ("  Max messages  : {0}" -f $max)
     Write-Host ("  Images        : {0}" -f $imgs)
+    Write-Host ("  API credits   : {0}" -f ($(if ($credits -ne "") { $credits } else { "n/a" })))
 }
 else {
     Write-Host "Lumo quota check FAILED at $when"
     Write-Host ("  Reason        : {0}" -f $note)
-    Write-Host ("  Error row appended to CSV" )
+    Write-Host "  Error row appended to CSV" )
 }
