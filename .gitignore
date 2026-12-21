@@ -1,0 +1,8 @@
+# Personal usage data — never commit
+quota-history.csv
+quota-vars.inc
+last-response.txt
+
+# Local scratch
+__pycache__/
+*.pyc
